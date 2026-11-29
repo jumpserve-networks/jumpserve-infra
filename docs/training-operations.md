@@ -8,6 +8,10 @@ role can publish source archives and invoke the release document from
 `jumpserve-networks/jumpserve-front-end` on protected `main`. The coordinator
 executes both operations as `ec2-user`.
 
+The operations stack also grants the coordinator role read access to the
+private batch requests. The coordinator uses the stored training set to
+select its benchmark inputs.
+
 ## Initial deployment
 
 Use the `CoordinatorInstance` and `TrainingBatchBucketName` outputs from

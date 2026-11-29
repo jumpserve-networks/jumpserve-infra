@@ -65,6 +65,7 @@ def template():
     coordinator = sub(aws_id + ":ec2:${AWS::Region}:${AWS::AccountId}:instance/${CoordinatorInstance}")
     document_arn = aws_id + ":ssm:${AWS::Region}:${AWS::AccountId}:document/"
     archives = sub(bucket + "/runtime/archives/*")
+    requests = sub(bucket + "/requests/*.json")
     receipts = sub(bucket + "/runtime/receipts/*")
     diagnostics = sub(bucket + "/diagnostics/*")
     diagnostic_command = allow("ssm:SendCommand", [sub(document_arn + "${DiagnosticsDocument}"), coordinator])
@@ -121,7 +122,7 @@ def template():
                 "Type": "AWS::IAM::Policy",
                 "Properties": {"PolicyName": "JumpServeTrainingOperationArtifacts",
                                "Roles": ["JumpServeSyntheticBatchCoordinator"],
-                               "PolicyDocument": policy(allow("s3:GetObject", archives),
+                               "PolicyDocument": policy(allow("s3:GetObject", [archives, requests]),
                                                         allow("s3:PutObject", [receipts, diagnostics]))},
             },
         },
