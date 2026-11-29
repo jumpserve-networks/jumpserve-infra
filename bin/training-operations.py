@@ -135,17 +135,28 @@ def install_runtime(bucket, digest):
         unpacked = work / "source"
         unpacked.mkdir()
         unpack_runtime(incoming, unpacked)
-        if any((unpacked / file).read_bytes() != (current / file).read_bytes() for file in MANIFESTS):
-            raise OperationError("runtime_dependencies_changed")
+        dependencies_changed = any((unpacked / file).read_bytes() != (current / file).read_bytes()
+                                   for file in MANIFESTS)
         stage = work / "stage"
         stage.mkdir()
         for name in SOURCE_DIRECTORIES | MANIFESTS:
             (unpacked / name).rename(stage / name)
-        for name in RETAINED_DIRECTORIES:
+        retained = RETAINED_DIRECTORIES - {"node_modules"} if dependencies_changed else RETAINED_DIRECTORIES
+        for name in retained:
             existing = (current / name).resolve(strict=True)
             if existing.name != name or existing.parent.parent != releases.resolve() or not existing.is_dir():
                 raise OperationError("unexpected_retained_directory")
             (stage / name).symlink_to(existing, target_is_directory=True)
+        if dependencies_changed:
+            try:
+                subprocess.run(["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"],
+                               cwd=stage, timeout=200, check=True, capture_output=True)
+                subprocess.run(["node", "--import", "./scripts/lib/register-typescript.mjs", "--input-type=module",
+                                "-e", "await import('./scripts/lib/jumpserve-synthetic-batch.mjs'); "
+                                      "await import('./scripts/jumpserve-assessment.mjs')"],
+                               cwd=stage, timeout=20, check=True, capture_output=True)
+            except (OSError, subprocess.SubprocessError) as error:
+                raise OperationError("runtime_dependencies_install_failed") from error
         for file in ("scripts/run-jumpserve-synthetic-batch.mjs", "scripts/lib/jumpserve-synthetic-ec2.mjs"):
             subprocess.run(["node", "--check", str(stage / file)], timeout=15, check=True, capture_output=True)
         runner = stage / "scripts/run-jumpserve-training-batch.py"
