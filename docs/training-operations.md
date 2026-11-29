@@ -48,9 +48,18 @@ when the coordinator is idle. The workflow packages the protected commit,
 uploads a content-addressed archive and verifies the coordinator's receipt.
 The installer checks the digest, takes the batch lock, and atomically switches
 the active release. It retains the previous release and reuses the existing
-benchmark inputs and dependency directories from their original release.
-Dependency changes require provisioning the matching dependencies on the
-coordinator before activating that release.
+benchmark inputs. With unchanged manifests it reuses the previous dependencies.
+For changed manifests, it installs production dependencies from the reviewed
+lockfile in the new release directory with npm lifecycle scripts disabled.
+It checks that the runner modules load before switching the active release.
+A `runtime_dependencies_install_failed` receipt leaves the previous release active.
+
+Amplify publishes website changes from protected `main`. The GitHub release
+workflow uses OIDC for coordinator releases. Use the renewable
+`jumpserve-training-automation` profile for status checks and diagnostic receipts.
+Routine releases and those reads use temporary credentials automatically.
+Use the operator SSO profile for administrative changes such as IAM policy
+updates and first-time secret provisioning.
 
 The receipt key is `runtime/receipts/<workflow-run-id>-<attempt>.json` in
 the training bucket. If a request times out, read its receipt before issuing a

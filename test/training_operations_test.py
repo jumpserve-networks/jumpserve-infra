@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import runpy
 import shutil
+import subprocess
 import tarfile
 from tempfile import TemporaryDirectory
 import unittest
@@ -97,30 +98,33 @@ class TrainingOperationsTests(unittest.TestCase):
         with self.assertRaisesRegex(OPS["OperationError"], "batch_active"):
             OPS["recover_stage"](Path("/unavailable"), {"status": "running"}, "Example", "generator")
 
+    def release_fixture(self, root):
+        runtime, runs = root / "runtime", root / "runs"
+        old = runtime / "releases" / "baseline"
+        for name in OPS["RETAINED_DIRECTORIES"]:
+            (old / name).mkdir(parents=True)
+        runs.mkdir()
+        (runtime / "current").symlink_to(old)
+        archive = root / "source.tar.gz"
+        with tarfile.open(archive, "w:gz") as output:
+            for name in OPS["SOURCE_DIRECTORIES"]:
+                entry = tarfile.TarInfo(name)
+                entry.type = tarfile.DIRTYPE
+                output.addfile(entry)
+            for name in (*OPS["MANIFESTS"], "scripts/run-jumpserve-synthetic-batch.mjs",
+                         "scripts/lib/jumpserve-synthetic-ec2.mjs", "scripts/run-jumpserve-training-batch.py"):
+                value = b"{}" if name in OPS["MANIFESTS"] else b""
+                entry = tarfile.TarInfo(name)
+                entry.size = len(value)
+                output.addfile(entry, io.BytesIO(value))
+                if name in OPS["MANIFESTS"]:
+                    (old / name).write_bytes(value)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        return runtime, runs, old, archive, digest
+
     def test_release_reuses_approved_inputs_and_leaves_previous_release_available(self):
         with TemporaryDirectory() as directory:
-            root = Path(directory).resolve()
-            runtime, runs = root / "runtime", root / "runs"
-            old = runtime / "releases" / "baseline"
-            for name in OPS["RETAINED_DIRECTORIES"]:
-                (old / name).mkdir(parents=True)
-            runs.mkdir()
-            (runtime / "current").symlink_to(old)
-            archive = root / "source.tar.gz"
-            with tarfile.open(archive, "w:gz") as output:
-                for name in OPS["SOURCE_DIRECTORIES"]:
-                    entry = tarfile.TarInfo(name)
-                    entry.type = tarfile.DIRTYPE
-                    output.addfile(entry)
-                for name in (*OPS["MANIFESTS"], "scripts/run-jumpserve-synthetic-batch.mjs",
-                             "scripts/lib/jumpserve-synthetic-ec2.mjs", "scripts/run-jumpserve-training-batch.py"):
-                    value = b"{}" if name in OPS["MANIFESTS"] else b""
-                    entry = tarfile.TarInfo(name)
-                    entry.size = len(value)
-                    output.addfile(entry, io.BytesIO(value))
-                    if name in OPS["MANIFESTS"]:
-                        (old / name).write_bytes(value)
-            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            runtime, runs, old, archive, digest = self.release_fixture(Path(directory).resolve())
             with patch.dict(OPS["install_runtime"].__globals__, {
                 "RUNTIME": runtime, "RUNS": runs, "aws": lambda *args: shutil.copyfile(archive, args[-1]),
             }):
@@ -131,3 +135,43 @@ class TrainingOperationsTests(unittest.TestCase):
             for name in OPS["RETAINED_DIRECTORIES"]:
                 self.assertEqual((active / name).resolve(), old / name)
             self.assertTrue(old.is_dir())
+
+    def test_manifest_change_stages_dependencies_and_checks_imports_before_switching(self):
+        with TemporaryDirectory() as directory:
+            runtime, runs, old, archive, digest = self.release_fixture(Path(directory).resolve())
+            (old / "package-lock.json").write_bytes(b'{"name":"previous"}')
+            previous_modules = old / "node_modules"
+            (previous_modules / "retained").touch()
+            current = runtime / "current"
+            release = runtime / "releases" / digest
+            npm_args = ["npm", "ci", "--omit=dev", "--ignore-scripts", "--no-audit", "--no-fund"]
+
+            def run(args, *, cwd=None, **_):
+                self.assertEqual(current.resolve(), old)
+                if args[0] == "npm":
+                    self.assertEqual(args, npm_args)
+                    self.assertEqual((cwd / "package-lock.json").read_bytes(), b"{}")
+                    self.assertFalse((cwd / "node_modules").exists())
+                    (cwd / "node_modules").mkdir()
+                elif "--import" in args:
+                    self.assertTrue((cwd / "node_modules").is_dir())
+                    if reject_import:
+                        raise subprocess.CalledProcessError(1, args)
+
+            reject_import = True
+            with patch.dict(OPS["install_runtime"].__globals__, {
+                "RUNTIME": runtime, "RUNS": runs, "aws": lambda *args: shutil.copyfile(archive, args[-1]),
+            }), patch("subprocess.run", side_effect=run) as commands:
+                with self.assertRaisesRegex(OPS["OperationError"], "runtime_dependencies_install_failed"):
+                    OPS["install_runtime"]("fixture-bucket", digest)
+                self.assertEqual(current.resolve(), old)
+                self.assertFalse(release.exists())
+                reject_import = False
+                commands.reset_mock()
+                OPS["install_runtime"]("fixture-bucket", digest)
+                self.assertEqual(commands.call_args_list[0].args[0], npm_args)
+                self.assertIn("--import", commands.call_args_list[1].args[0])
+            self.assertEqual(current.resolve(), release)
+            self.assertEqual((release / "node_modules").resolve(), release / "node_modules")
+            self.assertEqual((release / "pdfs").resolve(), old / "pdfs")
+            self.assertTrue((previous_modules / "retained").is_file())
