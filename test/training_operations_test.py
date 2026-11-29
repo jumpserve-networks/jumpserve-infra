@@ -29,6 +29,12 @@ class TrainingOperationsTests(unittest.TestCase):
         self.assertIn("${DiagnosticsDocument}", json.dumps(local_policy[0]))
         self.assertNotIn("ReleaseDocument", json.dumps(local_policy))
         self.assertEqual(release_policy[2]["Condition"], {"Null": {"s3:if-none-match": "false"}})
+        coordinator_policy = resources["CoordinatorArtifactAccess"]["Properties"]["PolicyDocument"]["Statement"]
+        self.assertEqual(coordinator_policy[0]["Action"], "s3:GetObject")
+        self.assertEqual(coordinator_policy[0]["Resource"], [
+            {"Fn::Sub": "arn:${AWS::Partition}:s3:::${TrainingBatchBucketName}/runtime/archives/*"},
+            {"Fn::Sub": "arn:${AWS::Partition}:s3:::${TrainingBatchBucketName}/requests/*.json"},
+        ])
         for name in ("ReleaseDocument", "DiagnosticsDocument"):
             document = resources[name]["Properties"]["Content"]
             self.assertTrue(all(p["interpolationType"] == "ENV_VAR" and p["allowedPattern"]
