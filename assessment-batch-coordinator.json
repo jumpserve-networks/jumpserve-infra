@@ -493,6 +493,8 @@
         "PolicyDocument": {
           "Version": "2012-10-17",
           "Statement": [
+            { "Effect": "Allow", "Action": "s3:GetObject",
+              "Resource": { "Fn::Sub": "${TrainingBatchBucket.Arn}/requests/*.json" } },
             { "Effect": "Allow", "Action": "s3:PutObject", "Resource": [
               { "Fn::Sub": "${TrainingBatchBucket.Arn}/progress/*" },
               { "Fn::Sub": "${TrainingBatchBucket.Arn}/activity/*" }
