@@ -23,11 +23,17 @@ def main():
         "202611210001_jumpserve_mcp_assessments.sql", "202611220001_jumpserve_skill_pdf_copies.sql",
         "202611220002_jumpserve_assessment_sources.sql", "202611220004_jumpserve_private_assessments.sql",
         "202611230001_jumpserve_private_evaluation_results.sql", "202611290002_jumpserve_uploaded_assessment_runs.sql",
+        "202611290004_jumpserve_large_assessment_pdfs.sql", "202611300001_jumpserve_assessment_pdf_limit.sql",
     ):
         query((fixture.ROOT / "database" / name).read_text())
 
     assessment, next_assessment, lease, next_lease, version = (str(uuid4()) for _ in range(5))
     digest = "a" * 64
+    assert query("select file_size_limit from storage.buckets where id='research-paper-uploads'") == "50000000"
+    limit_source = f"""insert into research_skill_sources(id,owner_id,sha256,byte_count)
+      values ('{uuid4()}', {owner}, '{digest}', 50000000)"""
+    fixture.rejects(lambda: query(limit_source.replace("50000000", "50000001")))
+    query(limit_source)
     query(f"""insert into research_skill_sources(id,owner_id,sha256,byte_count)
       values ('{assessment}', {other}, '{digest}', 23), ('{next_assessment}', {owner}, '{digest}', 23)""")
     enqueue = f"select research_queue_uploaded_assessment({other},'{assessment}')"
@@ -72,6 +78,42 @@ def main():
     assert not query(claim, role="service_role")
     assert query(f"select status from research_uploaded_assessment_runs where assessment_id='{next_assessment}'") == "failed"
     print("PASS owner isolation, duplicate queue and lease delivery, private atomic save, and expired lease")
+
+    visibility = fixture.ROOT / "database/202612020001_jumpserve_assessment_visibility.sql"
+    query(visibility.read_text())
+    assert query(
+        f"select visibility is null from research_skill_submissions where id='{assessment}'"
+    ) == "t"
+    assert not query(f"select research_skill_shared('{assessment}')", role="anon")
+
+    for choice in ("public", "private"):
+        new_assessment, new_lease = (str(uuid4()) for _ in range(2))
+        query(f"""insert into research_skill_sources(id,owner_id,sha256,byte_count)
+          values ('{new_assessment}', {owner}, '{digest}', 23);
+          insert into storage.objects values
+          (2,'research-paper-uploads','jumpserve-mcp/{new_assessment}.pdf',now())
+          on conflict (id) do update set name=excluded.name""")
+        queue = f"select research_queue_uploaded_assessment({owner},'{new_assessment}','{choice}')"
+        for role in ("anon", "authenticated"):
+            fixture.rejects(lambda: query(queue, role=role))
+        assert not query(queue.replace(owner, other), role="service_role")
+        assert query(queue, role="service_role") == "queued"
+        opposite = "private" if choice == "public" else "public"
+        assert query(queue.replace(choice, opposite), role="service_role") == "visibility_conflict"
+        shared = f"select research_skill_shared('{new_assessment}')"
+        assert not query(shared, role="anon")
+        assert query(claim.replace(lease, new_lease), role="service_role") == new_assessment
+        saved = finish.replace(assessment, new_assessment).replace(lease, new_lease)
+        result = query(saved, role="service_role")
+        assert result and query(saved, role="service_role") == result
+        assert query(queue, role="service_role") == "completed"
+        assert query(f"select visibility from research_skill_submissions where id='{new_assessment}'") == choice
+        public_result = query(shared, role="anon")
+        if choice == "public":
+            assert "Local PDF fixture" in public_result and "pdf_copy" not in public_result
+        else:
+            assert not public_result
+    print("PASS immutable upload visibility, unchanged legacy access, and public PDF protection")
 
 
 if __name__ == "__main__":
