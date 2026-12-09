@@ -147,6 +147,41 @@ def main():
     assert query(f"select research_queue_uploaded_assessment({owner},'{initial}','public')", role="service_role") == "visibility_conflict"
     print("PASS supporting materials remain private and resume preserves the original assessment")
 
+    migration = fixture.ROOT / "database/202612090002_jumpserve_materials_assessment_visibility.sql"
+    query(migration.read_text())
+    initial_queue = f"select research_queue_assessment_with_materials({owner},'{initial}','{initial}',{initial_materials}"
+    assert query(initial_queue + ")", role="service_role") == "queued"
+    assert query(initial_queue + ",'public')", role="service_role") == "visibility_conflict"
+    legacy_lease = str(uuid4())
+    assert query(newer_claim.replace(supported_lease, legacy_lease), role="service_role") == initial
+    query(f"select research_fail_uploaded_assessment('{initial}','{legacy_lease}')", role="service_role")
+
+    public_initial, public_followup = (str(uuid4()) for _ in range(2))
+    query(f"insert into research_skill_sources values ('{public_initial}',{owner},'{digest}',23)")
+    for material_id, source_id, material_inputs in (
+        (public_initial, public_initial, initial_materials),
+        (public_followup, public_initial, materials),
+    ):
+        material_lease = str(uuid4())
+        publish = f"select research_queue_assessment_with_materials({owner},'{material_id}','{source_id}',{material_inputs},'public')"
+        for role in ("anon", "authenticated"):
+            fixture.rejects(lambda: query(publish, role=role))
+            fixture.rejects(lambda: query("select supporting_materials from research_uploaded_assessment_runs", role=role))
+        fixture.rejects(lambda: query(publish.replace("'public'", "'unlisted'"), role="service_role"))
+        assert not query(publish.replace(owner, other), role="service_role")
+        assert query(publish, role="service_role") == "queued"
+        assert query(publish.replace("'public'", "'private'"), role="service_role") == "visibility_conflict"
+        assert query(newer_claim.replace(supported_lease, material_lease), role="service_role") == material_id
+        query(f"insert into storage.objects values (4,'research-paper-uploads','jumpserve-mcp/{material_id}.pdf',now())"
+              " on conflict (id) do update set name=excluded.name")
+        saved = finish.replace(assessment, material_id).replace(lease, material_lease)
+        assert query(saved, role="service_role")
+        assert query(publish, role="service_role") == "completed"
+        public_result = query(f"select research_skill_shared('{material_id}')", role="anon")
+        assert "Local PDF fixture" in public_result and "pdf_copy" not in public_result
+        assert "supporting_materials" not in public_result and "clarification" not in public_result
+    print("PASS public assessments with supporting materials, owner isolation, and immutable visibility")
+
 
 if __name__ == "__main__":
     main()
