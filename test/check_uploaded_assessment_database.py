@@ -115,6 +115,38 @@ def main():
             assert not public_result
     print("PASS immutable upload visibility, unchanged legacy access, and public PDF protection")
 
+    query((fixture.ROOT / "database" / "202612090001_jumpserve_assessment_materials.sql").read_text())
+    child, supported_lease, initial = (str(uuid4()) for _ in range(3))
+    materials = fixture.sql_json({"clarification": "Use the original workload.", "target": {"claims": [{"id": "C1"}]}})
+    resume = f"select research_queue_assessment_with_materials({owner},'{child}','{new_assessment}',{materials})"
+    newer_claim = f"select assessment_id from research_claim_uploaded_assessment('{supported_lease}','{version}', true)"
+    for role in ("anon", "authenticated"):
+        fixture.rejects(lambda: query(resume, role=role))
+        fixture.rejects(lambda: query(newer_claim, role=role))
+    assert not query(resume.replace(owner, other), role="service_role")
+    with ThreadPoolExecutor(2) as pool:
+        assert list(pool.map(lambda _: query(resume, role="service_role"), range(2))) == ["queued", "queued"]
+    assert query(resume.replace("original workload", "revised workload"), role="service_role") == "conflict"
+    assert query(f"select sha256 from research_skill_sources where id='{child}'") == digest
+    assert not query(claim, role="service_role")
+    assert query(newer_claim, role="service_role") == child
+    assert query(newer_claim, role="service_role") == child
+    assert query(f"select resumed_from from research_uploaded_assessment_runs where assessment_id='{child}'") == new_assessment
+    assert query(f"select visibility from research_uploaded_assessment_runs where assessment_id='{child}'") == "private"
+    query(f"insert into storage.objects values (3,'research-paper-uploads','jumpserve-mcp/{child}.pdf',now())")
+    parent_before = query(f"select bundle from research_skill_submissions where id='{new_assessment}'")
+    child_result = query(finish.replace(assessment, child).replace(lease, supported_lease), role="service_role")
+    assert child_result and query(resume, role="service_role") == "completed"
+    assert query(f"select bundle from research_skill_submissions where id='{new_assessment}'") == parent_before
+    assert not query(f"select research_skill_shared('{child}')", role="anon")
+    assert query("select public from storage.buckets where id='research-assessment-materials'") == "f"
+    query(f"insert into research_skill_sources values ('{initial}',{owner},'{digest}',23)")
+    initial_materials = fixture.sql_json({"clarification": "Use the author dataset."})
+    assert query(f"select research_queue_assessment_with_materials({owner},'{initial}','{initial}',{initial_materials})",
+                 role="service_role") == "queued"
+    assert query(f"select research_queue_uploaded_assessment({owner},'{initial}','public')", role="service_role") == "visibility_conflict"
+    print("PASS supporting materials remain private and resume preserves the original assessment")
+
 
 if __name__ == "__main__":
     main()
