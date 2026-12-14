@@ -152,6 +152,13 @@
               "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*" }
             },
             {
+              "Sid": "LaunchWithOwnedTemplate",
+              "Effect": "Allow",
+              "Action": "ec2:RunInstances",
+              "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*" },
+              "Condition": { "StringEquals": { "ec2:ResourceTag/JumpServeBatchWorker": "true" } }
+            },
+            {
               "Sid": "PassOnlySsmWorker",
               "Effect": "Allow",
               "Action": "iam:PassRole",
