@@ -80,6 +80,20 @@
               "Condition": { "StringEquals": { "ec2:ResourceTag/JumpServeBatchWorker": "true" } }
             },
             {
+              "Sid": "CreateOwnedLaunchTemplate",
+              "Effect": "Allow",
+              "Action": "ec2:CreateLaunchTemplate",
+              "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*" },
+              "Condition": { "StringEquals": { "aws:RequestTag/JumpServeBatchWorker": "true" } }
+            },
+            {
+              "Sid": "DeleteOwnedLaunchTemplate",
+              "Effect": "Allow",
+              "Action": "ec2:DeleteLaunchTemplate",
+              "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*" },
+              "Condition": { "StringEquals": { "ec2:ResourceTag/JumpServeBatchWorker": "true" } }
+            },
+            {
               "Sid": "TagOnlyOnCreate",
               "Effect": "Allow",
               "Action": "ec2:CreateTags",
@@ -88,7 +102,7 @@
                 "aws:RequestTag/JumpServeBatchWorker": "true",
                 "ec2:CreateAction": [
                   "CreateVpc", "CreateInternetGateway", "CreateSubnet", "CreateRouteTable",
-                  "CreateSecurityGroup", "RunInstances"
+                  "CreateSecurityGroup", "CreateLaunchTemplate", "RunInstances"
                 ]
               } }
             },
@@ -106,7 +120,7 @@
               "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*" },
               "Condition": {
                 "StringEquals": { "aws:RequestTag/JumpServeBatchWorker": "true",
-                  "ec2:InstanceType": ["t3.small", "t3.medium", "t3.large"], "ec2:MetadataHttpTokens": "required" },
+                  "ec2:InstanceType": ["t3.small", "t3.medium", "t3.large", "c8i.large"], "ec2:MetadataHttpTokens": "required" },
                 "NumericEquals": { "ec2:MetadataHttpPutResponseHopLimit": 1 }
               }
             },
@@ -136,6 +150,13 @@
               "Effect": "Allow",
               "Action": "ec2:RunInstances",
               "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:network-interface/*" }
+            },
+            {
+              "Sid": "LaunchWithOwnedTemplate",
+              "Effect": "Allow",
+              "Action": "ec2:RunInstances",
+              "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:launch-template/*" },
+              "Condition": { "StringEquals": { "ec2:ResourceTag/JumpServeBatchWorker": "true" } }
             },
             {
               "Sid": "PassOnlySsmWorker",
