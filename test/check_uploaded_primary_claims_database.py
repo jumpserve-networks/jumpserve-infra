@@ -9,7 +9,12 @@ def main():
     uploads.main()
     fixture = uploads.fixture
     query = fixture.query
-    query((fixture.ROOT / "database" / "202612120001_jumpserve_uploaded_primary_claims.sql").read_text())
+    for migration in (
+        "202611300002_jumpserve_uploaded_assessment_progress.sql",
+        "202612120001_jumpserve_uploaded_primary_claims.sql",
+        "202612140001_jumpserve_uploaded_assessment_finalization.sql",
+    ):
+        query((fixture.ROOT / "database" / migration).read_text())
 
     assessment, lease, version = (str(uuid4()) for _ in range(3))
     digest = "a" * 64
@@ -42,9 +47,9 @@ def main():
     legacy_finish = f"""select research_finish_uploaded_assessment(
       '{assessment}','{lease}','{'c' * 64}',{fixture.sql_json(bundle)})"""
 
-    def finish(assessment_bundle=bundle, claim_coverage=coverage):
+    def finish(assessment_bundle=bundle, claim_coverage=coverage, using_lease=lease):
         return query(f"""select research_finish_uploaded_assessment_with_claims(
-          '{assessment}','{lease}','{'c' * 64}',{fixture.sql_json(assessment_bundle)},
+          '{assessment}','{using_lease}','{'c' * 64}',{fixture.sql_json(assessment_bundle)},
           {fixture.sql_json(claim_coverage)})""", role="service_role")
 
     for role in ("anon", "authenticated"):
@@ -63,9 +68,24 @@ def main():
     where = f"where assessment_id='{assessment}'"
     assert query("select count(evaluation) from research_uploaded_assessment_claims " + where) == "0"
     assert query("select status from research_uploaded_assessment_runs " + where) == "running"
-    result = finish()
-    assert result and finish() == result
-    assert not finish(claim_coverage=[{**coverage[0], "blocker": "Changed after save."}])
+    recovery_lease = str(uuid4())
+    recover = f"select research_claim_uploaded_finalization('{assessment}','{recovery_lease}')"
+    for role in ("anon", "authenticated"):
+        fixture.rejects(lambda: query(recover, role=role))
+    assert query(recover, role="service_role") == "f"
+    original = query("select (owner_id, started_at, guidance_version_id) from research_uploaded_assessment_runs " + where)
+    query(f"select research_fail_uploaded_assessment('{assessment}','{lease}')", role="service_role")
+    assert query(recover, role="service_role") == "t"
+    assert query(recover, role="service_role") == "t"
+    assert query(recover.replace(recovery_lease, str(uuid4())), role="service_role") == "f"
+    assert query("select (owner_id, started_at, guidance_version_id) from research_uploaded_assessment_runs " + where) == original
+    assert not finish()
+    assert query(checkpoint.replace(lease, recovery_lease), role="service_role") == "t"
+    result = finish(using_lease=recovery_lease)
+    assert result and finish(using_lease=recovery_lease) == result
+    assert not finish(claim_coverage=[{**coverage[0], "blocker": "Changed after save."}], using_lease=recovery_lease)
+    assert query(recover, role="service_role") == "f"
+    assert query("select count(*) from research_skill_generator_results " + where) == "1"
     assert query("select status from research_uploaded_assessment_runs " + where) == "completed"
     assert query("select evaluation->>'outcome' from research_uploaded_assessment_claims " + where) == "untested"
     print("PASS primary-claim lease, private immutable checkpoint, and atomic assessment completion")
