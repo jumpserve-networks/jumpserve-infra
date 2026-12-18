@@ -425,6 +425,69 @@
         }
       }
     },
+    "UploadedAssessmentCheckpointBucket": {
+      "Type": "AWS::S3::Bucket",
+      "Condition": "WebBatchStartEnabled",
+      "DeletionPolicy": "Retain",
+      "UpdateReplacePolicy": "Retain",
+      "Properties": {
+        "BucketEncryption": { "ServerSideEncryptionConfiguration": [{ "ServerSideEncryptionByDefault": { "SSEAlgorithm": "AES256" } }] },
+        "OwnershipControls": { "Rules": [{ "ObjectOwnership": "BucketOwnerEnforced" }] },
+        "LifecycleConfiguration": { "Rules": [{
+          "Id": "ExpireAssessmentCheckpoints", "Prefix": "assessment-checkpoints/", "Status": "Enabled", "ExpirationInDays": 30
+        }] },
+        "PublicAccessBlockConfiguration": {
+          "BlockPublicAcls": true, "IgnorePublicAcls": true, "BlockPublicPolicy": true, "RestrictPublicBuckets": true
+        }
+      }
+    },
+    "UploadedAssessmentCheckpointAccess": {
+      "Type": "AWS::IAM::Policy",
+      "Condition": "WebBatchStartEnabled",
+      "Properties": {
+        "PolicyName": "JumpServeUploadedAssessmentCheckpointAccess",
+        "Roles": [{ "Ref": "CoordinatorRole" }],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            { "Effect": "Allow", "Action": "s3:ListBucket", "Resource": { "Fn::GetAtt": ["UploadedAssessmentCheckpointBucket", "Arn"] },
+              "Condition": { "StringLike": { "s3:prefix": "assessment-checkpoints/*" } } },
+            { "Effect": "Allow", "Action": ["s3:GetObject", "s3:PutObject"],
+              "Resource": { "Fn::Sub": "${UploadedAssessmentCheckpointBucket.Arn}/assessment-checkpoints/*" } },
+            { "Effect": "Allow", "Action": ["ec2:DescribeInstances", "ec2:DescribeVolumes"], "Resource": "*",
+              "Condition": { "StringEquals": { "aws:RequestedRegion": { "Ref": "AWS::Region" } } } },
+            { "Effect": "Allow", "Action": "ec2:CreateTags",
+              "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*" },
+              "Condition": {
+                "StringEquals": { "ec2:ResourceTag/JumpServeCheckpointWorker": "true", "aws:RequestTag/JumpServeEvidenceReady": "true" },
+                "ForAllValues:StringEquals": { "aws:TagKeys": ["JumpServeEvidenceReady"] }
+              } },
+            { "Effect": "Allow", "Action": "ec2:DeleteVolume",
+              "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*" },
+              "Condition": { "StringEquals": { "ec2:ResourceTag/JumpServeCheckpointWorker": "true" } } }
+          ]
+        }
+      }
+    },
+    "UploadedAssessmentCheckpointAttach": {
+      "Type": "AWS::IAM::Policy",
+      "Condition": "WebBatchStartEnabled",
+      "Properties": {
+        "PolicyName": "JumpServeUploadedAssessmentCheckpointAttach",
+        "Roles": ["JumpServeExperimentExecution"],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            { "Effect": "Allow", "Action": ["ec2:AttachVolume", "ec2:DetachVolume"],
+              "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:volume/*" },
+              "Condition": { "StringEquals": { "ec2:ResourceTag/JumpServeCheckpointWorker": "true" } } },
+            { "Effect": "Allow", "Action": ["ec2:AttachVolume", "ec2:DetachVolume"],
+              "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*" },
+              "Condition": { "StringEquals": { "ec2:ResourceTag/JumpServeCheckpointWorker": "true" } } }
+          ]
+        }
+      }
+    },
     "TrainingBatchStartDocument": {
       "Type": "AWS::SSM::Document",
       "Condition": "WebBatchStartEnabled",
@@ -682,6 +745,7 @@
   "Outputs": {
     "CoordinatorInstance": { "Value": { "Ref": "Coordinator" } },
     "CoordinatorRoleArn": { "Value": { "Fn::GetAtt": ["CoordinatorRole", "Arn"] } },
+    "UploadedAssessmentCheckpointBucketName": { "Condition": "WebBatchStartEnabled", "Value": { "Ref": "UploadedAssessmentCheckpointBucket" } },
     "TrainingBatchBucketName": { "Condition": "WebBatchStartEnabled", "Value": { "Ref": "TrainingBatchBucket" } },
     "TrainingTerminalViewerUrl": { "Condition": "TrainingBatchTerminalEnabled", "Value": { "Fn::Sub": "wss://${TrainingTerminalApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/terminal" } },
     "TrainingTerminalPublisherUrl": { "Condition": "TrainingBatchTerminalEnabled", "Value": { "Fn::Sub": "https://${TrainingTerminalApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/terminal" } },
