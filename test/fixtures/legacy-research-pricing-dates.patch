@@ -1,0 +1,158 @@
+--- a/research_workflow/tests/test_autonomy.py
++++ b/research_workflow/tests/test_autonomy.py
+@@ -4,10 +4,22 @@
+ import sys
+ import unittest
+ import uuid
++from functools import partial
+ from pathlib import Path
+ from unittest.mock import patch
+ sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
+ import api,autonomy,autonomy_model as model,autonomy_sources as sources,store,workflow
++
++
++def use_fixture_model_pricing():
++ # These mocked provider calls exercise the checked-in pricing policy as of its review date.
++ pricing = partial(model.reservation, today=dt.date.fromisoformat(model.PRICING['checked_at']))
++ patcher = patch.object(model, 'reservation', pricing)
++ patcher.start()
++ unittest.addModuleCleanup(patcher.stop)
++
++
++setUpModule = use_fixture_model_pricing
+
+ def answer(action='blocked'):
+  return dict(action=action,reason='evidence-incomplete',blockers=[],claims=[],check_id=None,proposal=None,ready=None,coverage_complete=False,assessment_label=None,evidence_ids=[])
+--- a/research_workflow/tests/test_autonomy_followups.py
++++ b/research_workflow/tests/test_autonomy_followups.py
+@@ -149,7 +149,7 @@
+             quote=autonomy_costs.bounded_quote(spec,today=dt.datetime(2026,10,19,tzinfo=dt.timezone.utc));self.assertEqual(quote['cents'],1);self.assertEqual(quote['quote']['spec_sha256'],workflow.digest(spec))
+             with self.assertRaisesRegex(ValueError,'expired'):autonomy_costs.bounded_quote(spec,today=dt.datetime(2027,1,1,tzinfo=dt.timezone.utc))
+         with patch.dict(os.environ,dict(env,NETWORK_BOUNDED_FUNCTION=env['NETWORK_BOUNDED_FUNCTION'].removesuffix(':1'))):
+-            with self.assertRaisesRegex(ValueError,'immutable'):autonomy_costs.bounded_quote(spec)
++            with self.assertRaisesRegex(ValueError,'immutable'):autonomy_costs.bounded_quote(spec,today=dt.datetime(2026,10,19,tzinfo=dt.timezone.utc))
+
+     def test_actual_tcp_exchanges_preserve_bytes_units_and_close_sockets(self):
+         for size,count,delay in ((1,1,0),(65536,16,1)):
+--- a/research_workflow/tests/test_builder_work_packet.py
++++ b/research_workflow/tests/test_builder_work_packet.py
+@@ -1,4 +1,5 @@
+ """Development regressions for observed stalls; no live models or measurements."""
++import datetime as dt
+ import copy
+ import json
+ import os
+@@ -130,20 +131,21 @@
+         with self.assertRaises(ValueError):network_spec.specs(other,verify_hashes=False)
+
+     def test_new_counter_policy_requires_qualification_and_exact_immutable_hash(self):
++        fixture_date=dt.datetime(2026,11,20,tzinfo=dt.timezone.utc)
+         spec=network_spec.specs(self.full_grid(),verify_hashes=False)[0]
+         policy=json.loads(autonomy_costs.NETEM_POLICY_PATH.read_bytes())
+         with tempfile.TemporaryDirectory() as tmp:
+             path=Path(tmp)/'policy.json';policy['approved_for_lab_execution']=False;path.write_bytes(canonical(policy))
+             with patch.object(autonomy_costs,'NETEM_POLICY_PATH',path):
+-                with self.assertRaisesRegex(ValueError,'operational qualification'):autonomy_costs.builtin_quote(canonical(spec))
++                with self.assertRaisesRegex(ValueError,'operational qualification'):autonomy_costs.builtin_quote(canonical(spec),today=fixture_date)
+             policy['approved_for_lab_execution']=True;path.write_bytes(canonical(policy))
+             env=dict(NETWORK_NETEM_IPERF_FUNCTION='arn:aws:lambda:us-east-1:395567831870:function:Fixture:1',NETWORK_NETEM_IPERF_POLICY_SHA256=digest(canonical(policy)))
+             with patch.object(autonomy_costs,'NETEM_POLICY_PATH',path),patch.dict(os.environ,env):
+-                quote=autonomy_costs.builtin_quote(canonical(spec));self.assertEqual(quote['cents'],100)
++                quote=autonomy_costs.builtin_quote(canonical(spec),today=fixture_date);self.assertEqual(quote['cents'],100)
+                 spec['limits']['max_network_bytes']=100000000001
+-                with self.assertRaisesRegex(ValueError,'counter/output'):autonomy_costs.builtin_quote(canonical(spec))
++                with self.assertRaisesRegex(ValueError,'counter/output'):autonomy_costs.builtin_quote(canonical(spec),today=fixture_date)
+             with patch.object(autonomy_costs,'NETEM_POLICY_PATH',path),patch.dict(os.environ,dict(env,NETWORK_NETEM_IPERF_POLICY_SHA256='0'*64)):
+-                with self.assertRaisesRegex(ValueError,'matching server-owned'):autonomy_costs.builtin_quote(canonical(network_spec.specs(self.full_grid(),verify_hashes=False)[0]))
++                with self.assertRaisesRegex(ValueError,'matching server-owned'):autonomy_costs.builtin_quote(canonical(network_spec.specs(self.full_grid(),verify_hashes=False)[0]),today=fixture_date)
+         contract=autonomy_inputs.runner_contracts()['netem-iperf-v1']
+         self.assertEqual(contract['counter_envelope']['maximum_bytes'],100000000000)
+
+--- a/research_workflow/tests/test_executable_methods.py
++++ b/research_workflow/tests/test_executable_methods.py
+@@ -11,6 +11,7 @@
+ import source_arithmetic as arithmetic
+ import autonomy,autonomy_model,model_dispatch
+ import netem_iperf,network_spec,network_execution,network_package,autonomy_costs,shared_campaigns,runtime_retry,workflow
++from test_autonomy import use_fixture_model_pricing as setUpModule
+
+ def arithmetic_fixture():
+     quote='Control 72.0; treatment 97.2; difference 25.2; change 35.0%.'
+--- a/research_workflow/tests/test_experiment_builder.py
++++ b/research_workflow/tests/test_experiment_builder.py
+@@ -1,4 +1,5 @@
+ """Builder development cases; no credentials, provider calls or cloud changes."""
++import datetime as dt
+ import io,json,os,subprocess,sys,tempfile,unittest,uuid,zipfile
+ from pathlib import Path
+ from unittest.mock import patch,Mock
+@@ -169,17 +170,18 @@
+         with patch.object(autonomy_costs,'BUILT_POLICY_PATH',Path(autonomy_costs.__file__).parent/'policies/built-package-costs-v1.json'):
+             with self.assertRaisesRegex(ValueError,'awaits operational validation'):autonomy_costs.builtin_quote(b'{"runner":"built-package-v1"}')
+     def test_lab_policy_quote_requires_exact_executor_policy_and_resource_envelope(self):
++        fixture_date=dt.datetime(2026,11,20,tzinfo=dt.timezone.utc)
+         # Retain this regression for the previously qualified v2 policy. New
+         # ceilings require separate approval rather than inheriting that review.
+         path=Path(autonomy_costs.__file__).parent/'policies/built-package-costs-v2.json'
+         policy=json.loads(path.read_bytes());spec=dict(runner='built-package-v1',config=dict(package=dict(sha256=policy['wrapper_sha256'])),limits=dict(max_instances=1,wall_seconds=1800,max_network_bytes=10000000000,max_output_bytes=3000000))
+         env=dict(NETWORK_BUILT_PACKAGE_FUNCTION='arn:aws:lambda:us-east-1:395567831870:function:FixedLabExecutor:1',NETWORK_BUILT_PACKAGE_POLICY_SHA256=autonomy.digest(autonomy.canonical(policy)))
+         with patch.object(autonomy_costs,'BUILT_POLICY_PATH',path),patch.dict(os.environ,env):
+-            quote=autonomy_costs.builtin_quote(autonomy.canonical(spec));self.assertEqual(quote['cents'],1000);self.assertIsNone(quote['quote']['measured_charges_usd']);self.assertFalse(quote['quote']['hard_resource_bounds_verified'])
++            quote=autonomy_costs.builtin_quote(autonomy.canonical(spec),today=fixture_date);self.assertEqual(quote['cents'],1000);self.assertIsNone(quote['quote']['measured_charges_usd']);self.assertFalse(quote['quote']['hard_resource_bounds_verified'])
+             spec['limits']['max_instances']=2
+-            with self.assertRaisesRegex(ValueError,'exceeds'):autonomy_costs.builtin_quote(autonomy.canonical(spec))
++            with self.assertRaisesRegex(ValueError,'exceeds'):autonomy_costs.builtin_quote(autonomy.canonical(spec),today=fixture_date)
+         with patch.object(autonomy_costs,'BUILT_POLICY_PATH',path),patch.dict(os.environ,dict(env,NETWORK_BUILT_PACKAGE_POLICY_SHA256='0'*64)):
+-            with self.assertRaisesRegex(ValueError,'matching server-owned'):autonomy_costs.builtin_quote(autonomy.canonical(spec))
++            with self.assertRaisesRegex(ValueError,'matching server-owned'):autonomy_costs.builtin_quote(autonomy.canonical(spec),today=fixture_date)
+     def test_frozen_project_is_deterministic_and_requires_actual_files(self):
+         with tempfile.TemporaryDirectory() as tmp:
+             root=Path(tmp)/'project';project(root);first=package.freeze(root)
+--- a/research_workflow/tests/test_inspection_identifiers.py
++++ b/research_workflow/tests/test_inspection_identifiers.py
+@@ -4,6 +4,7 @@
+ import uuid
+ from unittest.mock import patch
+ from test_autonomy import answer, response, task
++from test_autonomy import use_fixture_model_pricing as setUpModule
+ import autonomy
+ import autonomy_model as model
+
+--- a/research_workflow/tests/test_network_traffic_allowance.py
++++ b/research_workflow/tests/test_network_traffic_allowance.py
+@@ -58,6 +58,7 @@
+                     costs.builtin_quote(canonical(dict(runner=runner)))
+
+     def test_approved_fixture_quote_enforces_hash_expiry_and_other_bounds(self):
++        fixture_date=dt.datetime(2026,11,20,tzinfo=dt.timezone.utc)
+         for runner,path,proto,prefix,reservation in (
+             ('built-package-v1',costs.BUILT_POLICY_PATH,built_protocol(),'BUILT_PACKAGE',2000),
+             ('netem-iperf-v1',costs.NETEM_POLICY_PATH,packet_tests.CounterEnvelope().full_grid(),'NETEM_IPERF',100)):
+@@ -69,14 +70,14 @@
+                 attr='BUILT_POLICY_PATH' if runner=='built-package-v1' else 'NETEM_POLICY_PATH'
+                 env={f'NETWORK_{prefix}_FUNCTION':'arn:aws:lambda:us-east-1:395567831870:function:SoftwareFixture:1',f'NETWORK_{prefix}_POLICY_SHA256':digest(canonical(policy))}
+                 with patch.object(costs,attr,fixture),patch.dict(os.environ,env):
+-                    quote=costs.builtin_quote(canonical(spec));self.assertEqual(quote['cents'],reservation)
++                    quote=costs.builtin_quote(canonical(spec),today=fixture_date);self.assertEqual(quote['cents'],reservation)
+                     self.assertIsNone(quote['quote']['measured_charges_usd'])
+                     for key,bad in (('max_network_bytes',MAXIMUM+1),('max_instances',2),('wall_seconds',1801),('max_output_bytes',3000001)):
+                         changed=copy.deepcopy(spec);changed['limits'][key]=bad
+-                        with self.subTest(key=key),self.assertRaises(ValueError):costs.builtin_quote(canonical(changed))
++                        with self.subTest(key=key),self.assertRaises(ValueError):costs.builtin_quote(canonical(changed),today=fixture_date)
+                     with self.assertRaisesRegex(ValueError,'expired'):costs.builtin_quote(canonical(spec),today=dt.datetime(2026,11,27,tzinfo=dt.timezone.utc))
+                     with patch.dict(os.environ,{f'NETWORK_{prefix}_POLICY_SHA256':'0'*64}):
+-                        with self.assertRaisesRegex(ValueError,'matching server-owned'):costs.builtin_quote(canonical(spec))
++                        with self.assertRaisesRegex(ValueError,'matching server-owned'):costs.builtin_quote(canonical(spec),today=fixture_date)
+
+     def test_contracts_and_requested_full_grid_allowance_stay_consistent(self):
+         contracts=autonomy_inputs.runner_contracts()
+--- a/research_workflow/tests/test_paper_selection.py
++++ b/research_workflow/tests/test_paper_selection.py
+@@ -10,6 +10,7 @@
+ import autonomy, autonomy_model as model, paper_selection as selection, paper_uploads, store
+ from workflow import canonical, digest
+ from test_autonomy import task, answer, response
++from test_autonomy import use_fixture_model_pricing as setUpModule
+
+ def records(count):
+  return [dict(id=str(uuid.uuid5(uuid.NAMESPACE_URL,'selection:'+str(i))),source_id=str(uuid.uuid4()),location='PDF page '+str(i+1),
