@@ -41,15 +41,28 @@
                 },
                 {
                   "Effect": "Allow",
-                  "Action": ["ec2:CreateVpc", "ec2:CreateInternetGateway", "ec2:CreateSubnet", "ec2:CreateRouteTable", "ec2:CreateSecurityGroup"],
+                  "Action": ["ec2:CreateVpc", "ec2:CreateInternetGateway"],
                   "Resource": [
                     { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:vpc/*" },
-                    { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:internet-gateway/*" },
+                    { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:internet-gateway/*" }
+                  ],
+                  "Condition": { "StringEquals": { "aws:RequestTag/JumpServeHostedTestbed": "true" } }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": ["ec2:CreateSubnet", "ec2:CreateRouteTable", "ec2:CreateSecurityGroup"],
+                  "Resource": [
                     { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:subnet/*" },
                     { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:route-table/*" },
                     { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:security-group/*" }
                   ],
                   "Condition": { "StringEquals": { "aws:RequestTag/JumpServeHostedTestbed": "true" } }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": ["ec2:CreateSubnet", "ec2:CreateRouteTable", "ec2:CreateSecurityGroup"],
+                  "Resource": { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:vpc/*" },
+                  "Condition": { "StringEquals": { "ec2:ResourceTag/JumpServeHostedTestbed": "true" } }
                 },
                 {
                   "Effect": "Allow",
