@@ -1,0 +1,243 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Coordinator-only access for regional, peer-only JumpServe EC2 experiment leases",
+  "Rules": {
+    "JumpServeCommercialAccount": {
+      "Assertions": [
+        {
+          "Assert": { "Fn::Equals": [{ "Ref": "AWS::AccountId" }, "395567831870"] },
+          "AssertDescription": "Install in the JumpServe experiment account."
+        },
+        {
+          "Assert": { "Fn::Equals": [{ "Ref": "AWS::Partition" }, "aws"] },
+          "AssertDescription": "This stack applies to the commercial AWS partition."
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "ExecutionRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "JumpServeHostedExperimentExecution",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{ "Effect": "Allow", "Principal": { "Service": "cloudformation.amazonaws.com" }, "Action": "sts:AssumeRole" }]
+        },
+        "Policies": [
+          {
+            "PolicyName": "LeasedRegionalEc2",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                { "Effect": "Allow", "Action": "ec2:Describe*", "Resource": "*" },
+                {
+                  "Effect": "Allow",
+                  "Action": ["ssm:GetParameter", "ssm:GetParameters"],
+                  "Resource": [
+                    "arn:aws:ssm:*::parameter/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64",
+                    "arn:aws:ssm:*::parameter/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64"
+                  ]
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": ["ec2:CreateVpc", "ec2:CreateInternetGateway", "ec2:CreateSubnet", "ec2:CreateRouteTable", "ec2:CreateSecurityGroup"],
+                  "Resource": [
+                    { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:vpc/*" },
+                    { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:internet-gateway/*" },
+                    { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:subnet/*" },
+                    { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:route-table/*" },
+                    { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:security-group/*" }
+                  ],
+                  "Condition": { "StringEquals": { "aws:RequestTag/JumpServeHostedTestbed": "true" } }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "ec2:ModifyVpcAttribute", "ec2:AttachInternetGateway", "ec2:DetachInternetGateway",
+                    "ec2:CreateRoute", "ec2:DeleteRoute", "ec2:AssociateRouteTable", "ec2:DisassociateRouteTable",
+                    "ec2:AuthorizeSecurityGroupIngress", "ec2:RevokeSecurityGroupIngress",
+                    "ec2:AuthorizeSecurityGroupEgress", "ec2:RevokeSecurityGroupEgress",
+                    "ec2:DeleteVpc", "ec2:DeleteInternetGateway", "ec2:DeleteSubnet", "ec2:DeleteRouteTable",
+                    "ec2:DeleteSecurityGroup", "ec2:TerminateInstances"
+                  ],
+                  "Resource": { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:*" },
+                  "Condition": { "StringEquals": { "ec2:ResourceTag/JumpServeHostedTestbed": "true" } }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "ec2:CreateTags",
+                  "Resource": { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:*" },
+                  "Condition": { "StringEquals": {
+                    "aws:RequestTag/JumpServeHostedTestbed": "true",
+                    "ec2:CreateAction": ["CreateVpc", "CreateInternetGateway", "CreateSubnet", "CreateRouteTable", "CreateSecurityGroup", "RunInstances"]
+                  } }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "ec2:RunInstances",
+                  "Resource": "arn:aws:ec2:*::image/ami-*",
+                  "Condition": { "StringEquals": { "ec2:Owner": "amazon" } }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "ec2:RunInstances",
+                  "Resource": { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:instance/*" },
+                  "Condition": {
+                    "StringEquals": {
+                      "aws:RequestTag/JumpServeHostedTestbed": "true",
+                      "ec2:InstanceType": ["t3.small", "t3.medium", "t4g.small", "t4g.medium"],
+                      "ec2:MetadataHttpTokens": "required"
+                    },
+                    "NumericEquals": { "ec2:MetadataHttpPutResponseHopLimit": 1 }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "ec2:RunInstances",
+                  "Resource": { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:volume/*" },
+                  "Condition": {
+                    "Bool": { "ec2:Encrypted": "true" },
+                    "StringEquals": { "ec2:VolumeType": "gp3", "aws:RequestTag/JumpServeHostedTestbed": "true" },
+                    "NumericLessThanEquals": { "ec2:VolumeSize": 8 }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "ec2:RunInstances",
+                  "Resource": [
+                    { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:subnet/*" },
+                    { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:security-group/*" }
+                  ],
+                  "Condition": { "StringEquals": { "ec2:ResourceTag/JumpServeHostedTestbed": "true" } }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "ec2:RunInstances",
+                  "Resource": { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:network-interface/*" }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "CleanupRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "JumpServeHostedExperimentCleanup",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "Service": "scheduler.amazonaws.com" },
+            "Action": "sts:AssumeRole",
+            "Condition": {
+              "StringEquals": { "aws:SourceAccount": { "Ref": "AWS::AccountId" } },
+              "ArnLike": { "aws:SourceArn": { "Fn::Sub": "arn:aws:scheduler:*:${AWS::AccountId}:schedule-group/default" } }
+            }
+          }]
+        },
+        "Policies": [{
+          "PolicyName": "ExpireOnlyHostedExperimentStacks",
+          "PolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [{
+              "Effect": "Allow",
+              "Action": "cloudformation:DeleteStack",
+              "Resource": { "Fn::Sub": "arn:aws:cloudformation:*:${AWS::AccountId}:stack/JumpServeHostedExperiment-*/*" },
+              "Condition": { "StringEquals": { "aws:ResourceTag/JumpServeManaged": "assessment" } }
+            }]
+          }
+        }]
+      }
+    },
+    "ClientRole": {
+      "Type": "AWS::IAM::Role",
+      "Properties": {
+        "RoleName": "JumpServeHostedExperimentClient",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "AWS": { "Fn::Sub": "arn:aws:iam::${AWS::AccountId}:role/JumpServeSyntheticBatchCoordinator" } },
+            "Action": "sts:AssumeRole"
+          }]
+        },
+        "Policies": [{
+          "PolicyName": "HostedExperimentLeaseLifecycle",
+          "PolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": "cloudformation:CreateStack",
+                "Resource": { "Fn::Sub": "arn:aws:cloudformation:*:${AWS::AccountId}:stack/JumpServeHostedExperiment-*/*" },
+                "Condition": { "StringEquals": {
+                  "aws:RequestTag/JumpServeManaged": "assessment",
+                  "cloudformation:RoleArn": { "Fn::GetAtt": ["ExecutionRole", "Arn"] }
+                } }
+              },
+              {
+                "Effect": "Allow",
+                "Action": "cloudformation:TagResource",
+                "Resource": { "Fn::Sub": "arn:aws:cloudformation:*:${AWS::AccountId}:stack/JumpServeHostedExperiment-*/*" },
+                "Condition": { "StringEquals": { "aws:RequestTag/JumpServeManaged": "assessment" } }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["cloudformation:DescribeStacks", "cloudformation:ListStackResources"],
+                "Resource": { "Fn::Sub": "arn:aws:cloudformation:*:${AWS::AccountId}:stack/JumpServeHostedExperiment-*/*" }
+              },
+              {
+                "Effect": "Allow",
+                "Action": "cloudformation:DeleteStack",
+                "Resource": { "Fn::Sub": "arn:aws:cloudformation:*:${AWS::AccountId}:stack/JumpServeHostedExperiment-*/*" },
+                "Condition": { "StringEquals": { "aws:ResourceTag/JumpServeManaged": "assessment" } }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["scheduler:CreateSchedule", "scheduler:GetSchedule", "scheduler:DeleteSchedule"],
+                "Resource": { "Fn::Sub": "arn:aws:scheduler:*:${AWS::AccountId}:schedule/default/JumpServeHostedExperiment-*" }
+              },
+              {
+                "Effect": "Allow",
+                "Action": "iam:PassRole",
+                "Resource": { "Fn::GetAtt": ["ExecutionRole", "Arn"] },
+                "Condition": { "StringEquals": { "iam:PassedToService": "cloudformation.amazonaws.com" } }
+              },
+              {
+                "Effect": "Allow",
+                "Action": "iam:PassRole",
+                "Resource": { "Fn::GetAtt": ["CleanupRole", "Arn"] },
+                "Condition": { "StringEquals": { "iam:PassedToService": "scheduler.amazonaws.com" } }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["ec2:DescribeRegions", "ec2:DescribeAvailabilityZones", "ec2:DescribeInstanceTypeOfferings"],
+                "Resource": "*"
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["ec2:AuthorizeSecurityGroupIngress", "ec2:AuthorizeSecurityGroupEgress"],
+                "Resource": { "Fn::Sub": "arn:aws:ec2:*:${AWS::AccountId}:security-group/*" },
+                "Condition": { "StringEquals": { "ec2:ResourceTag/JumpServeHostedTestbed": "true" } }
+              }
+            ]
+          }
+        }]
+      }
+    },
+    "CoordinatorAccess": {
+      "Type": "AWS::IAM::Policy",
+      "Properties": {
+        "PolicyName": "AssumeHostedExperimentClient",
+        "Roles": ["JumpServeSyntheticBatchCoordinator"],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{ "Effect": "Allow", "Action": "sts:AssumeRole", "Resource": { "Fn::GetAtt": ["ClientRole", "Arn"] } }]
+        }
+      }
+    }
+  }
+}
