@@ -1,0 +1,103 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "Cross-account access for JumpServe managed AWS experiment runbooks",
+  "Parameters": {
+    "ExperimentAccountId": {
+      "Type": "String",
+      "AllowedPattern": "^[0-9]{12}$",
+      "Description": "Dedicated AWS member account for managed research experiments"
+    }
+  },
+  "Rules": {
+    "AccountSeparation": {
+      "Assertions": [{
+        "Assert": { "Fn::And": [
+          { "Fn::Not": [{ "Fn::Equals": [{ "Ref": "ExperimentAccountId" }, "395567831870"] }] },
+          { "Fn::Or": [
+            { "Fn::Equals": [{ "Ref": "AWS::AccountId" }, "395567831870"] },
+            { "Fn::Equals": [{ "Ref": "AWS::AccountId" }, { "Ref": "ExperimentAccountId" }] }
+          ] }
+        ] },
+        "AssertDescription": "Deploy in the coordinator account or the distinct, selected AWS experiment account."
+      }]
+    }
+  },
+  "Conditions": {
+    "InCoordinatorAccount": { "Fn::Equals": [{ "Ref": "AWS::AccountId" }, "395567831870"] },
+    "InExperimentAccount": { "Fn::Equals": [{ "Ref": "AWS::AccountId" }, { "Ref": "ExperimentAccountId" }] }
+  },
+  "Resources": {
+    "CoordinatorAccess": {
+      "Type": "AWS::IAM::Policy",
+      "Condition": "InCoordinatorAccount",
+      "Properties": {
+        "PolicyName": "AssumeManagedExperimentClient",
+        "Roles": ["JumpServeSyntheticBatchCoordinator"],
+        "PolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Action": "sts:AssumeRole",
+            "Resource": { "Fn::Sub": "arn:${AWS::Partition}:iam::${ExperimentAccountId}:role/JumpServeManagedExperimentClient" }
+          }]
+        }
+      }
+    },
+    "ExperimentClient": {
+      "Type": "AWS::IAM::Role",
+      "Condition": "InExperimentAccount",
+      "Properties": {
+        "RoleName": "JumpServeManagedExperimentClient",
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [{
+            "Effect": "Allow",
+            "Principal": { "AWS": { "Fn::Sub": "arn:${AWS::Partition}:iam::395567831870:role/JumpServeSyntheticBatchCoordinator" } },
+            "Action": "sts:AssumeRole"
+          }]
+        },
+        "Policies": [{
+          "PolicyName": "ManagedExperimentAutomation",
+          "PolicyDocument": {
+            "Version": "2012-10-17",
+            "Statement": [
+              {
+                "Effect": "Allow",
+                "Action": "ssm:DescribeDocument",
+                "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:document/JumpServeExperiment-*" }
+              },
+              {
+                "Effect": "Allow",
+                "Action": "ssm:StartAutomationExecution",
+                "Resource": [
+                  { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:document/JumpServeExperiment-*" },
+                  { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-definition/JumpServeExperiment-*:*" },
+                  { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-execution/*" }
+                ],
+                "Condition": { "StringEquals": { "aws:RequestTag/JumpServeManagedExperiment": "true" } }
+              },
+              {
+                "Effect": "Allow",
+                "Action": "ssm:AddTagsToResource",
+                "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-execution/*" },
+                "Condition": { "StringEquals": { "aws:RequestTag/JumpServeManagedExperiment": "true" } }
+              },
+              {
+                "Effect": "Allow",
+                "Action": ["ssm:GetAutomationExecution", "ssm:StopAutomationExecution"],
+                "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-execution/*" },
+                "Condition": { "StringEquals": { "aws:ResourceTag/JumpServeManagedExperiment": "true" } }
+              },
+              {
+                "Effect": "Allow",
+                "Action": "iam:PassRole",
+                "Resource": { "Fn::Sub": "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/JumpServeExperimentWorkload-*" },
+                "Condition": { "StringEquals": { "iam:PassedToService": "ssm.amazonaws.com" } }
+              }
+            ]
+          }
+        }]
+      }
+    }
+  }
+}

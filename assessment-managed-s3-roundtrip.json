@@ -1,0 +1,222 @@
+{
+  "AWSTemplateFormatVersion": "2010-09-09",
+  "Description": "JumpServe experiment capability for bounded S3 object upload and download",
+  "Parameters": {
+    "ExperimentAccountId": {
+      "Type": "String",
+      "AllowedPattern": "^[0-9]{12}$"
+    }
+  },
+  "Rules": {
+    "DedicatedExperimentAccount": {
+      "Assertions": [{
+        "Assert": { "Fn::And": [
+          { "Fn::Equals": [{ "Ref": "AWS::AccountId" }, { "Ref": "ExperimentAccountId" }] },
+          { "Fn::Not": [{ "Fn::Equals": [{ "Ref": "ExperimentAccountId" }, "395567831870"] }] }
+        ] },
+        "AssertDescription": "Deploy the S3 runbook in the selected dedicated AWS experiment account."
+      }]
+    }
+  },
+  "Conditions": {
+    "InExperimentAccount": {
+      "Fn::Not": [
+        {
+          "Fn::Equals": [
+            {
+              "Ref": "AWS::AccountId"
+            },
+            "395567831870"
+          ]
+        }
+      ]
+    }
+  },
+  "Resources": {
+    "WorkloadRole": {
+      "Type": "AWS::IAM::Role",
+      "Condition": "InExperimentAccount",
+      "Properties": {
+        "RoleName": { "Fn::Sub": "JumpServeExperimentWorkload-S3RoundTrip-${AWS::Region}" },
+        "AssumeRolePolicyDocument": {
+          "Version": "2012-10-17",
+          "Statement": [
+            {
+              "Effect": "Allow",
+              "Principal": {
+                "Service": "ssm.amazonaws.com"
+              },
+              "Action": "sts:AssumeRole",
+              "Condition": {
+                "StringEquals": {
+                  "aws:SourceAccount": {
+                    "Ref": "AWS::AccountId"
+                  }
+                },
+                "ArnLike": {
+                  "aws:SourceArn": {
+                    "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-execution/*"
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "Policies": [
+          {
+            "PolicyName": "TemporaryS3RoundTrip",
+            "PolicyDocument": {
+              "Version": "2012-10-17",
+              "Statement": [
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:CreateBucket",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:s3:::jumpserve-trial-${AWS::AccountId}-*"
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": "s3:DeleteBucket",
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:s3:::jumpserve-trial-${AWS::AccountId}-*"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "s3:ResourceAccount": {
+                        "Ref": "AWS::AccountId"
+                      }
+                    }
+                  }
+                },
+                {
+                  "Effect": "Allow",
+                  "Action": [
+                    "s3:PutObject",
+                    "s3:GetObject",
+                    "s3:DeleteObject"
+                  ],
+                  "Resource": {
+                    "Fn::Sub": "arn:${AWS::Partition}:s3:::jumpserve-trial-${AWS::AccountId}-*/sample"
+                  },
+                  "Condition": {
+                    "StringEquals": {
+                      "s3:ResourceAccount": {
+                        "Ref": "AWS::AccountId"
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "Runbook": {
+      "Type": "AWS::SSM::Document",
+      "Condition": "InExperimentAccount",
+      "Properties": {
+        "Name": "JumpServeExperiment-S3RoundTrip",
+        "DocumentType": "Automation",
+        "DocumentFormat": "JSON",
+        "UpdateMethod": "NewVersion",
+        "Content": {
+          "schemaVersion": "0.3",
+          "description": "Measure a bounded S3 object round trip and verify removal of the temporary bucket.",
+          "assumeRole": {
+            "Fn::GetAtt": [
+              "WorkloadRole",
+              "Arn"
+            ]
+          },
+          "parameters": {
+            "JumpServeAssessment": {
+              "type": "String",
+              "allowedPattern": "^[0-9a-f-]{36}$"
+            },
+            "JumpServeRequest": {
+              "type": "String",
+              "allowedPattern": "^[0-9a-f]{64}$"
+            },
+            "JumpServeExpiresAt": {
+              "type": "String"
+            },
+            "InputBytes": {
+              "type": "String",
+              "allowedPattern": "^[0-9]{1,7}$"
+            }
+          },
+          "outputs": [
+            "Observe.PutMilliseconds",
+            "Observe.GetMilliseconds",
+            "Observe.Bytes",
+            "Cleanup.Verified"
+          ],
+          "mainSteps": [
+            {
+              "name": "Observe",
+              "action": "aws:executeScript",
+              "timeoutSeconds": 90,
+              "onFailure": "step:Cleanup",
+              "onCancel": "step:Cleanup",
+              "isCritical": true,
+              "inputs": {
+                "Runtime": "python3.11",
+                "Handler": "measure",
+                "Script": "from datetime import datetime, timezone\nimport time\n\nimport boto3\nfrom botocore.config import Config\n\n\ndef measure(event, _context):\n    deadline = datetime.fromisoformat(event[\"expires_at\"])\n    if datetime.now(timezone.utc) >= deadline:\n        raise TimeoutError(\"The JumpServe experiment lease expired.\")\n    size = int(event[\"size\"])\n    if not 1 <= size <= 1048576:\n        raise ValueError(\"Choose a payload between 1 byte and 1 MiB.\")\n    region = event[\"region\"]\n    client = boto3.client(\"s3\", region_name=region, config=Config(\n        connect_timeout=3, read_timeout=10, retries={\"total_max_attempts\": 1}\n    ))\n    bucket = \"jumpserve-trial-\" + event[\"account\"] + \"-\" + event[\"request\"][:24]\n    arguments = {\"Bucket\": bucket}\n    if region != \"us-east-1\":\n        arguments[\"CreateBucketConfiguration\"] = {\"LocationConstraint\": region}\n    client.create_bucket(**arguments)\n    sample = b\"x\" * size\n    key = {\"Bucket\": bucket, \"Key\": \"sample\", \"ExpectedBucketOwner\": event[\"account\"]}\n    if datetime.now(timezone.utc) >= deadline:\n        raise TimeoutError(\"The JumpServe experiment lease expired.\")\n    started = time.perf_counter_ns()\n    client.put_object(**key, Body=sample)\n    uploaded = time.perf_counter_ns()\n    if datetime.now(timezone.utc) >= deadline:\n        raise TimeoutError(\"The JumpServe experiment lease expired.\")\n    result = client.get_object(**key)[\"Body\"]\n    try:\n        body = result.read(size + 1)\n    finally:\n        result.close()\n    downloaded = time.perf_counter_ns()\n    if datetime.now(timezone.utc) >= deadline:\n        raise TimeoutError(\"The JumpServe experiment lease expired.\")\n    if body != sample:\n        raise RuntimeError(\"The downloaded payload failed the byte-for-byte check.\")\n    return {\"PutMilliseconds\": format((uploaded - started) / 1e6, \".6f\"),\n            \"GetMilliseconds\": format((downloaded - uploaded) / 1e6, \".6f\"), \"Bytes\": size}\n",
+                "InputPayload": {
+                  "account": "{{global:ACCOUNT_ID}}",
+                  "region": "{{global:REGION}}",
+                  "request": "{{JumpServeRequest}}",
+                  "expires_at": "{{JumpServeExpiresAt}}",
+                  "size": "{{InputBytes}}"
+                }
+              },
+              "outputs": [
+                {
+                  "Name": "PutMilliseconds",
+                  "Selector": "$.Payload.PutMilliseconds",
+                  "Type": "String"
+                },
+                {
+                  "Name": "GetMilliseconds",
+                  "Selector": "$.Payload.GetMilliseconds",
+                  "Type": "String"
+                },
+                {
+                  "Name": "Bytes",
+                  "Selector": "$.Payload.Bytes",
+                  "Type": "Integer"
+                }
+              ]
+            },
+            {
+              "name": "Cleanup",
+              "action": "aws:executeScript",
+              "timeoutSeconds": 90,
+              "isEnd": true,
+              "inputs": {
+                "Runtime": "python3.11",
+                "Handler": "cleanup",
+                "Script": "import boto3\nfrom botocore.exceptions import ClientError\n\n\ndef cleanup(event, _context):\n    bucket = \"jumpserve-trial-\" + event[\"account\"] + \"-\" + event[\"request\"][:24]\n    client = boto3.client(\"s3\", region_name=event[\"region\"])\n    arguments = {\"Bucket\": bucket, \"ExpectedBucketOwner\": event[\"account\"]}\n    try:\n        client.delete_object(**arguments, Key=\"sample\")\n        client.delete_bucket(**arguments)\n    except ClientError as error:\n        if error.response[\"Error\"][\"Code\"] != \"NoSuchBucket\":\n            raise\n    return {\"Verified\": \"true\"}\n",
+                "InputPayload": {
+                  "account": "{{global:ACCOUNT_ID}}",
+                  "region": "{{global:REGION}}",
+                  "request": "{{JumpServeRequest}}"
+                }
+              },
+              "outputs": [
+                {
+                  "Name": "Verified",
+                  "Selector": "$.Payload.Verified",
+                  "Type": "String"
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}
