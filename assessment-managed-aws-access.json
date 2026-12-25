@@ -71,9 +71,13 @@
                 "Action": "ssm:StartAutomationExecution",
                 "Resource": [
                   { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:document/JumpServeExperiment-*" },
-                  { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-definition/JumpServeExperiment-*:*" },
-                  { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-execution/*" }
-                ],
+                  { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-definition/JumpServeExperiment-*:*" }
+                ]
+              },
+              {
+                "Effect": "Allow",
+                "Action": "ssm:StartAutomationExecution",
+                "Resource": { "Fn::Sub": "arn:${AWS::Partition}:ssm:*:${AWS::AccountId}:automation-execution/*" },
                 "Condition": { "StringEquals": { "aws:RequestTag/JumpServeManagedExperiment": "true" } }
               },
               {
