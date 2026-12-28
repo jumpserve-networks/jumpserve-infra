@@ -1,0 +1,293 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: IAM-authenticated assessment coordinator operations and queue alarms
+
+Parameters:
+  FrontendOrigin:
+    Type: String
+    AllowedPattern: 'https://[a-z0-9][a-z0-9.-]+'
+  CoordinatorRoleName:
+    Type: String
+    Default: JumpServeSyntheticBatchCoordinator
+    AllowedPattern: '[A-Za-z0-9+=,.@_-]{1,64}'
+  AlarmTopicArn:
+    Type: String
+    AllowedPattern: 'arn:[a-z0-9-]+:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]+'
+  EnableQueueMonitoring:
+    Type: String
+    AllowedValues: ['true', 'false']
+    Default: 'false'
+
+Conditions:
+  MonitoringEnabled: !Equals [!Ref EnableQueueMonitoring, 'true']
+
+Resources:
+  SigningKey:
+    Type: AWS::KMS::Key
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      Description: Sign hosted assessment requests for the JumpServe website
+      KeySpec: ECC_NIST_P256
+      KeyUsage: SIGN_VERIFY
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root' }
+            Action: 'kms:*'
+            Resource: '*'
+  BridgeLogs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/${AWS::StackName}-bridge'
+      RetentionInDays: 14
+  BridgeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: SignCoordinatorRequests
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: kms:Sign
+                Resource: !GetAtt SigningKey.Arn
+                Condition:
+                  StringEquals: { 'kms:SigningAlgorithm': ECDSA_SHA_256 }
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt BridgeLogs.Arn
+  Bridge:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${AWS::StackName}-bridge'
+      Runtime: python3.13
+      Handler: index.handler
+      Role: !GetAtt BridgeRole.Arn
+      Timeout: 28
+      MemorySize: 256
+      Environment:
+        Variables:
+          FRONTEND_ORIGIN: !Ref FrontendOrigin
+          SIGNING_KEY: !GetAtt SigningKey.Arn
+          COORDINATOR_STACK: !Ref AWS::StackName
+          ROLE_SESSION_PREFIX: !Sub 'arn:${AWS::Partition}:sts::${AWS::AccountId}:assumed-role/${CoordinatorRoleName}/'
+      Code:
+        ZipFile: |
+          import base64
+          import hashlib
+          import http.client
+          import json
+          import os
+          import time
+          from urllib.parse import urlsplit
+          import boto3
+
+          PATH = '/research-verification/api/assessment-results'
+          MAX_BODY_BYTES = 1_500_000
+          ORIGIN = os.environ['FRONTEND_ORIGIN']
+          KMS = boto3.client('kms')
+
+          def reply(status, data):
+              return {
+                  'statusCode': status,
+                  'headers': {'content-type': 'application/json', 'cache-control': 'private, no-store'},
+                  'body': json.dumps(data, separators=(',', ':')),
+              }
+
+          def metric(name, unit, value):
+              print(json.dumps({
+                  '_aws': {
+                      'Timestamp': int(time.time() * 1000),
+                      'CloudWatchMetrics': [{
+                          'Namespace': 'JumpServe/AssessmentQueue',
+                          'Dimensions': [['Coordinator']],
+                          'Metrics': [{'Name': name, 'Unit': unit}],
+                      }],
+                  },
+                  'Coordinator': os.environ['COORDINATOR_STACK'],
+                  name: value,
+              }))
+
+          def forward(body):
+              timestamp = str(int(time.time()))
+              prefix = f'jumpserve-assessment-coordinator-v1\n{ORIGIN}{PATH}\n{timestamp}\n'
+              signature = KMS.sign(
+                  KeyId=os.environ['SIGNING_KEY'],
+                  Message=hashlib.sha256(prefix.encode('utf-8') + body).digest(),
+                  MessageType='DIGEST',
+                  SigningAlgorithm='ECDSA_SHA_256',
+              )['Signature']
+              connection = http.client.HTTPSConnection(urlsplit(ORIGIN).hostname, timeout=23)
+              try:
+                  connection.request('POST', PATH, body=body, headers={
+                      'content-type': 'application/json',
+                      'x-jumpserve-coordinator-timestamp': timestamp,
+                      'x-jumpserve-coordinator-signature': base64.b64encode(signature).decode('ascii'),
+                  })
+                  response = connection.getresponse()
+                  result = response.read(MAX_BODY_BYTES + 1)
+                  if len(result) > MAX_BODY_BYTES:
+                      raise ValueError('Oversized assessment coordinator response')
+                  return response.status, json.loads(result)
+              finally:
+                  connection.close()
+
+          def handler(event, _context):
+              if event == {'read_queue_health': True}:
+                  try:
+                      status, result = forward(b'{"action":"coordinator_queue_health"}')
+                      age = result.get('oldest_queued_seconds')
+                      if status != 200 or type(age) is not int or age < 0:
+                          raise ValueError('Invalid queue health response')
+                      metric('OldestQueuedSeconds', 'Seconds', age)
+                      return
+                  except Exception:
+                      raise RuntimeError('Could not measure the JumpServe assessment queue') from None
+              principal = event.get('requestContext', {}).get('authorizer', {}).get('iam', {}).get('userArn', '')
+              if not isinstance(principal, str) or not principal.startswith(os.environ['ROLE_SESSION_PREFIX']):
+                  return reply(403, {'error': 'Assessment coordinator role required.'})
+              headers = event.get('headers', {})
+              if headers.get('content-type', '').split(';')[0].strip().lower() != 'application/json':
+                  return reply(415, {'error': 'JSON coordinator request required.'})
+              try:
+                  data = event.get('body') or ''
+                  body = base64.b64decode(data, validate=True) if event.get('isBase64Encoded') else data.encode('utf-8')
+                  if len(body) > MAX_BODY_BYTES:
+                      return reply(413, {'error': 'Assessment coordinator request too large.'})
+                  request = json.loads(body.decode('utf-8'))
+                  if not isinstance(request, dict) or not isinstance(request.get('action'), str):
+                      return reply(400, {'error': 'Assessment coordinator action required.'})
+              except (ValueError, TypeError, UnicodeError, AttributeError):
+                  return reply(400, {'error': 'Invalid assessment coordinator request.'})
+              try:
+                  status, result = forward(body)
+                  if status == 200 and request['action'] in (
+                          'claim_uploaded_assessment', 'record_uploaded_assessment_telemetry'):
+                      metric('SuccessfulQueueActivity', 'Count', 1)
+                  return reply(status, result)
+              except Exception:
+                  return reply(502, {'error': 'Assessment coordinator bridge unavailable.'})
+  Api:
+    Type: AWS::ApiGatewayV2::Api
+    Properties:
+      Name: !Ref AWS::StackName
+      ProtocolType: HTTP
+  Integration:
+    Type: AWS::ApiGatewayV2::Integration
+    Properties:
+      ApiId: !Ref Api
+      IntegrationType: AWS_PROXY
+      IntegrationUri: !GetAtt Bridge.Arn
+      PayloadFormatVersion: '2.0'
+  CoordinatorRoute:
+    Type: AWS::ApiGatewayV2::Route
+    Properties:
+      ApiId: !Ref Api
+      RouteKey: POST /assessment-coordinator
+      AuthorizationType: AWS_IAM
+      Target: !Sub 'integrations/${Integration}'
+  Stage:
+    Type: AWS::ApiGatewayV2::Stage
+    Properties:
+      ApiId: !Ref Api
+      StageName: '$default'
+      AutoDeploy: true
+  ApiPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Bridge
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/$default/POST/assessment-coordinator'
+  CoordinatorAccess:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: !Sub '${AWS::StackName}-Invoke'
+      Roles: [!Ref CoordinatorRoleName]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Action: execute-api:Invoke
+            Resource: !Sub 'arn:${AWS::Partition}:execute-api:${AWS::Region}:${AWS::AccountId}:${Api}/$default/POST/assessment-coordinator'
+  QueueMonitor:
+    Type: AWS::Events::Rule
+    Properties:
+      State: !If [MonitoringEnabled, ENABLED, DISABLED]
+      ScheduleExpression: rate(1 minute)
+      Targets:
+        - Id: QueueHealth
+          Arn: !GetAtt Bridge.Arn
+          Input: '{"read_queue_health":true}'
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 60
+            MaximumRetryAttempts: 0
+  MonitorPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Bridge
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt QueueMonitor.Arn
+  DelayedAssessmentAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      ActionsEnabled: !If [MonitoringEnabled, true, false]
+      AlarmName: !Sub '${AWS::StackName}-assessment-waiting'
+      AlarmDescription: An assessment is taking more than five minutes to receive a worker, or queue monitoring is unavailable.
+      Namespace: JumpServe/AssessmentQueue
+      MetricName: OldestQueuedSeconds
+      Dimensions: [{ Name: Coordinator, Value: !Ref AWS::StackName }]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      Threshold: 300
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopicArn]
+  NoQueueActivityAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      ActionsEnabled: !If [MonitoringEnabled, true, false]
+      AlarmName: !Sub '${AWS::StackName}-queue-inactive'
+      AlarmDescription: Assessments are queued and the coordinator has reported no successful queue or worker activity for five minutes.
+      EvaluationPeriods: 5
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopicArn]
+      Metrics:
+        - Id: waiting
+          MetricStat:
+            Metric:
+              Namespace: JumpServe/AssessmentQueue
+              MetricName: OldestQueuedSeconds
+              Dimensions: [{ Name: Coordinator, Value: !Ref AWS::StackName }]
+            Period: 60
+            Stat: Maximum
+          ReturnData: false
+        - Id: activity
+          MetricStat:
+            Metric:
+              Namespace: JumpServe/AssessmentQueue
+              MetricName: SuccessfulQueueActivity
+              Dimensions: [{ Name: Coordinator, Value: !Ref AWS::StackName }]
+            Period: 60
+            Stat: Sum
+          ReturnData: false
+        - Id: activitywhilewaiting
+          Expression: 'IF(waiting > 0, FILL(activity, 0), 1)'
+          ReturnData: true
+
+Outputs:
+  AssessmentCoordinatorApiUrl:
+    Value: !Sub '${Api.ApiEndpoint}/assessment-coordinator'
+  CoordinatorSigningKeyId:
+    Value: !Ref SigningKey
